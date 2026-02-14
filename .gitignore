@@ -1,0 +1,60 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Data & artifacts (large / generated)
+data/processed/
+data/raw/*.jsonl
+data/raw/*.json
+data/raw/*.conll
+data/raw/*.txt
+data/raw/*.tsv
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+artifacts/runs/*/
+artifacts/models/*/
+!artifacts/runs/.gitkeep
+!artifacts/models/.gitkeep
+
+# Model binaries & checkpoints
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx
+checkpoint-*/
+
+# HF / tokenizer caches
+.cache/
+*.lock
+
+# Tensorboard
+events.out.tfevents.*
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Env files
+.env
+.env.*
+data/
