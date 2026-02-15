@@ -16,6 +16,16 @@ from typing import Dict, List
 PROJECT_ROOT = Path(__file__).resolve().parent.parent  # mynea/
 DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
 DATA_PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
+
+# myNER 7-tags corpus directory (pre-split CoNLL files)
+MYNER_CORPUS_DIR = Path(__file__).resolve().parent.parent.parent / "myNER" / "7-tags" / "corpus_ver.1.0"
+
+# Expected myNER split filenames
+MYNER_SPLIT_FILES: Dict[str, str] = {
+    "train": "train_v5.conll",
+    "validation": "val_v5.conll",
+    "test": "test_v5.conll",
+}
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 RUNS_DIR = ARTIFACTS_DIR / "runs"
 MODELS_DIR = ARTIFACTS_DIR / "models"
@@ -54,6 +64,20 @@ CSV_COLUMN_TO_ENTITY: Dict[str, str] = {
     "NUMBER": "NUM",
 }
 
+# ──────────────────────────────────────────────
+# BIOES → BIO conversion (for myNER 7-tags corpus)
+# ──────────────────────────────────────────────
+# myNER uses BIOES tagging:  B-begin, I-inside, E-end, S-single, O-outside
+# We convert to BIO2:  S-XXX → B-XXX,  E-XXX → I-XXX,  B/I/O unchanged
+BIOES_TO_BIO: Dict[str, str] = {
+    "O": "O",
+}
+for _etype in ["PER", "ORG", "LOC", "DATE", "TIME", "NUM"]:
+    BIOES_TO_BIO[f"B-{_etype}"] = f"B-{_etype}"   # B → B
+    BIOES_TO_BIO[f"I-{_etype}"] = f"I-{_etype}"   # I → I
+    BIOES_TO_BIO[f"E-{_etype}"] = f"I-{_etype}"   # E → I  (end → inside)
+    BIOES_TO_BIO[f"S-{_etype}"] = f"B-{_etype}"   # S → B  (single → begin)
+
 LABEL2ID: Dict[str, int] = {lbl: idx for idx, lbl in enumerate(LABEL_LIST)}
 ID2LABEL: Dict[int, str] = {idx: lbl for idx, lbl in enumerate(LABEL_LIST)}
 NUM_LABELS: int = len(LABEL_LIST)
@@ -85,8 +109,8 @@ class TrainConfig:
 
     output_dir: str = str(RUNS_DIR / "distilbert-mm-en-ner")
     learning_rate: float = 2e-5
-    per_device_train_batch_size: int = 8
-    per_device_eval_batch_size: int = 8
+    per_device_train_batch_size: int = 32
+    per_device_eval_batch_size: int = 32
     num_train_epochs: int = 5
     weight_decay: float = 0.01
     eval_strategy: str = "epoch"

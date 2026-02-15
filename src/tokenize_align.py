@@ -49,22 +49,25 @@ from src.config import (
 # ──────────────────────────────────────────────
 
 
-def get_tokenizer(checkpoint: str | None = None) -> PreTrainedTokenizerBase:
-    """Load the subword tokenizer for the chosen model checkpoint.
+def get_tokenizer() -> PreTrainedTokenizerBase:
+    """Load the subword tokenizer from the base model checkpoint.
 
-    Parameters
-    ----------
-    checkpoint:
-        HuggingFace model identifier.  Falls back to
-        :data:`src.config.MODEL_CHECKPOINT` when *None*.
+    Always loads from the canonical HF model name
+    (:data:`src.config.MODEL_CHECKPOINT`) rather than a locally-saved
+    directory.  The tokenizer vocabulary does not change during
+    fine-tuning — only the model weights do — so the base checkpoint is
+    always the correct source.
+
+    This also avoids a spurious "incorrect regex pattern" warning that
+    ``transformers ≥ 4.57`` emits when reading a locally-saved
+    ``tokenizer.json`` file (false-positive Mistral regex check).
 
     Returns
     -------
     PreTrainedTokenizerBase
         The loaded tokenizer, ready for use with ``is_split_into_words=True``.
     """
-    checkpoint = checkpoint or MODEL_CHECKPOINT
-    return AutoTokenizer.from_pretrained(checkpoint)
+    return AutoTokenizer.from_pretrained(MODEL_CHECKPOINT)
 
 
 # ──────────────────────────────────────────────

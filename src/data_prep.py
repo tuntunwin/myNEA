@@ -23,10 +23,36 @@ C) CoNLL column format – blank-line-separated sentences:
      Google   B-ORG
      ကုမ္ပဏီ  I-ORG
 
+D) myNER 7-tags CoNLL – tab-separated 3-column BIOES format from the myNER corpus:
+     token<TAB>POS<TAB>NER_tag
+   where NER_tag uses BIOES scheme (B-begin, I-inside, E-end, S-single, O-outside).
+   The corpus ships pre-split as train_v5.conll / val_v5.conll / test_v5.conll.
+   BIOES tags are automatically converted to BIO2 during loading.
+
+   Ref: https://github.com/ye-kyaw-thu/myNER (7-tags/corpus_ver.1.0)
+
+E) Merge – combine multiple sources into a single unified dataset:
+     Loads data from two or more formats, concatenates them split-by-split
+     (train+train, validation+validation, test+test), and saves a single
+     merged DatasetDict.
+
+     Sources that ship with pre-defined splits (``myner``) keep their
+     original split boundaries.  Sources without pre-splits (``csv``,
+     ``jsonl``, ``conll``) are split using the configured ratios first,
+     then merged.
+
+     Default sources when none specified: ``csv`` + ``myner`` (the two
+     corpora known to this project).
+
 Usage:
     uv run python -m src.data_prep --format csv          # primary: batch NER CSV
     uv run python -m src.data_prep --format jsonl
     uv run python -m src.data_prep --format conll
+    uv run python -m src.data_prep --format myner        # myNER 7-tags pre-split corpus
+    uv run python -m src.data_prep --format myner --data-dir /path/to/corpus_ver.1.0
+    uv run python -m src.data_prep --format merge         # merge csv + myner (default)
+    uv run python -m src.data_prep --format merge --sources csv myner
+    uv run python -m src.data_prep --format merge --sources csv myner jsonl conll
     uv run python -m src.data_prep --demo                # generate synthetic demo data
 """
 
@@ -41,15 +67,20 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from datasets import Dataset, DatasetDict
+from collections import Counter
+
+from datasets import Dataset, DatasetDict, concatenate_datasets
 
 from src.config import (
+    BIOES_TO_BIO,
     CSV_COLUMN_TO_ENTITY,
     DATA_PROCESSED_DIR,
     DATA_RAW_DIR,
     LABEL2ID,
     LABEL_LIST,
     LABEL_LIST_PATH,
+    MYNER_CORPUS_DIR,
+    MYNER_SPLIT_FILES,
     TEST_RATIO,
     TRAIN_RATIO,
     VAL_RATIO,
@@ -156,6 +187,175 @@ def read_conll(path: Path) -> List[Dict[str, Any]]:
         samples.append({"tokens": list(tokens), "ner_tags": list(tags)})
 
     return samples
+
+
+# ──────────────────────────────────────────────
+# myNER 7-tags CoNLL reader  (BIOES → BIO)
+# ──────────────────────────────────────────────
+
+
+def read_myner_conll(path: Path) -> List[Dict[str, Any]]:
+    """Read a myNER 7-tags CoNLL file (3-column, tab-separated, BIOES scheme).
+
+    Expected format (one token per line, blank lines = sentence boundaries)::
+
+        ပက္ကော်	n	B-LOC
+        ရွာမ	n	I-LOC
+        ရွာ	n	E-LOC
+        သည်	ppm	O
+
+    Columns: ``token <TAB> POS_tag <TAB> NER_tag``
+
+    BIOES tags are converted to BIO2 on the fly:
+
+    - ``S-XXX`` → ``B-XXX``  (single-token entity → begin)
+    - ``E-XXX`` → ``I-XXX``  (end of entity → inside, for BIO2)
+    - ``B-XXX`` → ``B-XXX``  (unchanged)
+    - ``I-XXX`` → ``I-XXX``  (unchanged)
+    - ``O``     → ``O``      (unchanged)
+
+    Parameters
+    ----------
+    path:
+        Path to the ``.conll`` file.
+
+    Returns
+    -------
+    list[dict]
+        Each dict has ``"tokens"`` (list[str]) and ``"ner_tags"``
+        (list[int]) with BIO2 integer label IDs.
+    """
+    samples: List[Dict[str, Any]] = []
+    tokens: List[str] = []
+    tags: List[int] = []
+    unknown_tags: Dict[str, int] = {}
+
+    with open(path, "r", encoding="utf-8") as fh:
+        for line_no, line in enumerate(fh, 1):
+            line = line.rstrip("\n")
+
+            # Skip document boundaries and comments
+            if line.startswith("-DOCSTART-") or line.startswith("#"):
+                continue
+
+            # Blank line → sentence boundary
+            if not line.strip():
+                if tokens:
+                    samples.append({"tokens": list(tokens), "ner_tags": list(tags)})
+                    tokens.clear()
+                    tags.clear()
+                continue
+
+            # Tab-separated: token \t POS \t NER
+            parts = line.split("\t")
+            if len(parts) < 3:
+                # Fallback: try whitespace split (at least 3 columns)
+                parts = line.split()
+                if len(parts) < 3:
+                    logger.debug("Line %d: skipping malformed line: %s", line_no, line[:60])
+                    continue
+
+            tok = normalise_text(parts[0])
+            # POS tag is parts[1] — we discard it (not needed for NER)
+            bioes_tag = parts[2].strip()
+
+            # Convert BIOES → BIO2
+            bio_tag = BIOES_TO_BIO.get(bioes_tag)
+            if bio_tag is None:
+                # Unknown tag — count it and default to "O"
+                unknown_tags[bioes_tag] = unknown_tags.get(bioes_tag, 0) + 1
+                bio_tag = "O"
+
+            tag_id = LABEL2ID.get(bio_tag, LABEL2ID["O"])
+            tokens.append(tok)
+            tags.append(tag_id)
+
+    # Don't lose the last sentence if file doesn't end with a blank line
+    if tokens:
+        samples.append({"tokens": list(tokens), "ner_tags": list(tags)})
+
+    # Report unknown tags
+    if unknown_tags:
+        logger.warning(
+            "Unknown BIOES tags in %s (mapped to O): %s",
+            path.name,
+            unknown_tags,
+        )
+
+    return samples
+
+
+def load_myner_splits(data_dir: Optional[Path] = None) -> DatasetDict:
+    """Load the pre-split myNER 7-tags corpus as a :class:`DatasetDict`.
+
+    The myNER corpus ships with pre-defined train/val/test splits::
+
+        corpus_ver.1.0/
+            train_v5.conll
+            val_v5.conll
+            test_v5.conll
+
+    Each file is read with :func:`read_myner_conll` (BIOES → BIO conversion).
+
+    Parameters
+    ----------
+    data_dir:
+        Path to the corpus directory.  Defaults to
+        :data:`src.config.MYNER_CORPUS_DIR`.
+
+    Returns
+    -------
+    DatasetDict
+        With ``train``, ``validation``, and ``test`` splits.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the corpus directory or expected split files don't exist.
+    """
+    corpus_dir = data_dir or MYNER_CORPUS_DIR
+
+    if not corpus_dir.exists():
+        raise FileNotFoundError(
+            f"myNER corpus directory not found: {corpus_dir}\n"
+            "  Use --data-dir to specify the path to corpus_ver.1.0/"
+        )
+
+    splits: Dict[str, Dataset] = {}
+    total_entities: Dict[str, int] = {}
+
+    for split_name, filename in MYNER_SPLIT_FILES.items():
+        filepath = corpus_dir / filename
+
+        if not filepath.exists():
+            raise FileNotFoundError(
+                f"Expected myNER split file not found: {filepath}\n"
+                f"  The corpus directory should contain: "
+                f"{', '.join(MYNER_SPLIT_FILES.values())}"
+            )
+
+        print(f"  Reading {filename} …")
+        samples = read_myner_conll(filepath)
+
+        # Count entities for reporting
+        entity_count = 0
+        for s in samples:
+            for tag_id in s["ner_tags"]:
+                if LABEL_LIST[tag_id].startswith("B-"):
+                    entity_count += 1
+        total_entities[split_name] = entity_count
+
+        splits[split_name] = Dataset.from_list(samples)
+        print(f"    {split_name:12s}: {len(samples):6d} sentences, "
+              f"{entity_count:6d} entities")
+
+    dd = DatasetDict(splits)
+
+    # Summary
+    print()
+    entity_distribution_report(dd, source_label="myNER 7-tags")
+
+    return dd
 
 
 # ──────────────────────────────────────────────
@@ -464,7 +664,15 @@ READERS = {
     "csv": read_csv,
     "jsonl": read_jsonl,
     "conll": read_conll,
+    "myner": read_myner_conll,
 }
+
+# Formats that ship with their own pre-defined train/val/test splits.
+# These are loaded via dedicated loaders that return a DatasetDict directly.
+_PRESPLIT_FORMATS = {"myner"}
+
+# Default sources for merge mode — the two corpora known to this project.
+DEFAULT_MERGE_SOURCES: List[str] = ["csv", "myner"]
 
 
 # ──────────────────────────────────────────────
@@ -476,6 +684,7 @@ _EXT_MAP = {
     "csv": {".csv"},
     "jsonl": {".jsonl", ".json", ".ndjson"},
     "conll": {".conll", ".txt", ".tsv", ".bio"},
+    "myner": {".conll", ".txt", ".tsv"},
 }
 
 
@@ -565,6 +774,200 @@ def save_dataset(dd: DatasetDict) -> Path:
     print(f"  Label list saved → {LABEL_LIST_PATH}")
 
     return out_dir
+
+
+# ──────────────────────────────────────────────
+# Entity distribution reporting
+# ──────────────────────────────────────────────
+
+
+def entity_distribution_report(
+    dd: DatasetDict,
+    source_label: str = "",
+) -> Dict[str, Counter]:
+    """Print and return per-split entity-type counts for a DatasetDict.
+
+    Parameters
+    ----------
+    dd:
+        A DatasetDict with ``tokens`` and ``ner_tags`` columns.
+    source_label:
+        Optional label printed in the header (e.g. ``"csv"`` or ``"merged"``).
+
+    Returns
+    -------
+    dict[str, Counter]
+        Mapping from split name to a Counter of entity-type → count.
+    """
+    header = f"  Entity distribution"
+    if source_label:
+        header += f" [{source_label}]"
+    print(header)
+
+    all_types = ["LOC", "ORG", "PER", "DATE", "TIME", "NUM"]
+    split_counts: Dict[str, Counter] = {}
+
+    for split_name in ["train", "validation", "test"]:
+        if split_name not in dd:
+            continue
+        ds = dd[split_name]
+        type_counts: Counter = Counter()
+        for sample in ds:
+            for tag_id in sample["ner_tags"]:
+                lbl = LABEL_LIST[tag_id]
+                if lbl.startswith("B-"):
+                    type_counts[lbl[2:]] += 1
+        split_counts[split_name] = type_counts
+
+        total = sum(type_counts.values())
+        parts = []
+        for etype in all_types:
+            cnt = type_counts.get(etype, 0)
+            if cnt > 0:
+                parts.append(f"{etype}={cnt}")
+        print(f"    {split_name:12s}: {len(ds):6d} sents, "
+              f"{total:5d} entities  ({', '.join(parts)})")
+
+    return split_counts
+
+
+# ──────────────────────────────────────────────
+# Merge multiple data sources
+# ──────────────────────────────────────────────
+
+
+def _load_source_as_dd(
+    fmt: str,
+    myner_data_dir: Optional[Path] = None,
+) -> DatasetDict:
+    """Load a single data source and return it as a split DatasetDict.
+
+    Pre-split formats (``myner``) are loaded directly via their dedicated
+    loader.  All other formats load raw samples from :data:`DATA_RAW_DIR`
+    and split them using the configured ratios.
+
+    Parameters
+    ----------
+    fmt:
+        One of ``"csv"``, ``"jsonl"``, ``"conll"``, ``"myner"``.
+    myner_data_dir:
+        Optional override for the myNER corpus directory.
+
+    Returns
+    -------
+    DatasetDict
+        With ``train``, ``validation``, ``test`` splits.
+
+    Raises
+    ------
+    ValueError
+        If the format produces no data.
+    """
+    if fmt == "myner":
+        return load_myner_splits(data_dir=myner_data_dir)
+
+    # Non-pre-split format: load flat samples, then split
+    samples = load_raw_data(fmt)
+    if not samples:
+        raise ValueError(
+            f"No {fmt} data found in {DATA_RAW_DIR}. "
+            f"Place annotated {fmt} files there first."
+        )
+    return build_dataset(samples)
+
+
+def merge_datasets(
+    sources: Optional[List[str]] = None,
+    myner_data_dir: Optional[Path] = None,
+) -> DatasetDict:
+    """Load and merge multiple NER data sources into one DatasetDict.
+
+    Each source is loaded independently (with its own splits), then
+    matching splits are concatenated:
+    ``merged_train = concat(src1_train, src2_train, ...)``, etc.
+
+    Parameters
+    ----------
+    sources:
+        List of format names to merge, e.g. ``["csv", "myner"]``.
+        Defaults to :data:`DEFAULT_MERGE_SOURCES`.
+    myner_data_dir:
+        Optional override for the myNER corpus directory.
+
+    Returns
+    -------
+    DatasetDict
+        Unified dataset with ``train``, ``validation``, ``test`` splits.
+    """
+    sources = sources or list(DEFAULT_MERGE_SOURCES)
+
+    valid_formats = set(READERS.keys())
+    for src in sources:
+        if src not in valid_formats:
+            raise ValueError(
+                f"Unknown source format '{src}'. "
+                f"Valid formats: {sorted(valid_formats)}"
+            )
+
+    print(f"\n▸ Merge mode: combining {len(sources)} source(s): {sources}")
+
+    # ── Load each source as a DatasetDict ──
+    source_dds: List[tuple[str, DatasetDict]] = []
+    for fmt in sources:
+        print(f"\n── Loading source: {fmt} ──")
+        try:
+            dd = _load_source_as_dd(fmt, myner_data_dir=myner_data_dir)
+            source_dds.append((fmt, dd))
+            entity_distribution_report(dd, source_label=fmt)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"  ⚠ Skipping {fmt}: {exc}")
+            continue
+
+    if not source_dds:
+        raise ValueError(
+            "No data sources produced any data. "
+            "Check that files exist in the expected locations."
+        )
+
+    # If only one source loaded successfully, just return it
+    if len(source_dds) == 1:
+        name, dd = source_dds[0]
+        print(f"\n  Only one source ({name}) loaded — no merging needed.")
+        return dd
+
+    # ── Concatenate matching splits ──
+    print(f"\n── Merging splits ──")
+    split_names = ["train", "validation", "test"]
+    merged_splits: Dict[str, Dataset] = {}
+
+    for split_name in split_names:
+        # Collect (source_name, dataset) pairs for this split
+        contributions: List[tuple[str, Dataset]] = []
+        for fmt, dd in source_dds:
+            if split_name in dd:
+                contributions.append((fmt, dd[split_name]))
+
+        if not contributions:
+            print(f"  ⚠ No data for split '{split_name}' — skipping")
+            continue
+
+        merged = concatenate_datasets([ds for _, ds in contributions])
+        # Shuffle to interleave sources (prevents all of one source
+        # appearing contiguously, which could bias early/late training)
+        merged = merged.shuffle(seed=42)
+        merged_splits[split_name] = merged
+
+        # Report per-source contribution
+        parts = [f"{fmt}={len(ds)}" for fmt, ds in contributions]
+        print(f"  {split_name:12s}: {len(merged):6d} sentences  ({' + '.join(parts)})")
+
+    merged_dd = DatasetDict(merged_splits)
+
+    # ── Final distribution report ──
+    print()
+    entity_distribution_report(merged_dd, source_label="MERGED")
+
+    return merged_dd
 
 
 # ──────────────────────────────────────────────
@@ -784,9 +1187,26 @@ def main() -> None:
     )
     parser.add_argument(
         "--format",
-        choices=["csv", "jsonl", "conll"],
+        choices=["csv", "jsonl", "conll", "myner", "merge"],
         default="csv",
-        help="Format of annotation files in data/raw/ (default: csv)",
+        help="Format of annotation files (default: csv). "
+             "'myner' reads the myNER 7-tags pre-split BIOES CoNLL corpus. "
+             "'merge' combines multiple sources (see --sources).",
+    )
+    parser.add_argument(
+        "--sources",
+        nargs="+",
+        choices=["csv", "jsonl", "conll", "myner"],
+        default=None,
+        help="Source formats to merge (only with --format merge). "
+             f"Default: {DEFAULT_MERGE_SOURCES}",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="Path to corpus directory (used with --format myner or merge). "
+             f"Default: {MYNER_CORPUS_DIR}",
     )
     parser.add_argument(
         "--verbose",
@@ -820,6 +1240,21 @@ def main() -> None:
     if args.demo:
         print(f"\nGenerating {args.demo_size} demo sentences …")
         samples = generate_demo_data(n=args.demo_size)
+        dd = None  # will be built below
+    elif args.format == "merge":
+        # ── Merge mode: combine multiple sources ──
+        data_dir = Path(args.data_dir) if args.data_dir else None
+        sources = args.sources or list(DEFAULT_MERGE_SOURCES)
+        dd = merge_datasets(sources=sources, myner_data_dir=data_dir)
+        samples = None  # already split into dd
+    elif args.format == "myner":
+        # ── myNER 7-tags: load pre-split corpus directly ──
+        data_dir = Path(args.data_dir) if args.data_dir else None
+        corpus_dir = data_dir or MYNER_CORPUS_DIR
+        print(f"\nLoading myNER 7-tags corpus from {corpus_dir} …")
+        print(f"  (BIOES → BIO2 conversion enabled)")
+        dd = load_myner_splits(data_dir=data_dir)
+        samples = None  # already split into dd
     else:
         print(f"\nLoading raw data ({args.format}) from {DATA_RAW_DIR} …")
         samples = load_raw_data(args.format)
@@ -828,22 +1263,27 @@ def main() -> None:
                 "\nWARNING: No data found! Options:\n"
                 f"   - Place annotated files in {DATA_RAW_DIR}\n"
                 "   - Use --demo to generate synthetic samples\n"
+                "   - Use --format myner to load the myNER 7-tags corpus\n"
+                "   - Use --format merge to combine csv + myner\n"
             )
             return
+        dd = None  # will be built below
 
-    # Validate: quick sanity check on a few samples
-    for i, s in enumerate(samples[:3]):
-        assert len(s["tokens"]) == len(s["ner_tags"]), (
-            f"Sample {i}: token/tag length mismatch"
-        )
-        assert all(0 <= t < len(LABEL_LIST) for t in s["ner_tags"]), (
-            f"Sample {i}: tag ID out of range"
-        )
+    # If we have raw samples (not pre-split), validate and build splits
+    if samples is not None:
+        # Validate: quick sanity check on a few samples
+        for i, s in enumerate(samples[:3]):
+            assert len(s["tokens"]) == len(s["ner_tags"]), (
+                f"Sample {i}: token/tag length mismatch"
+            )
+            assert all(0 <= t < len(LABEL_LIST) for t in s["ner_tags"]), (
+                f"Sample {i}: tag ID out of range"
+            )
 
-    # Build splits
-    print(f"\nBuilding dataset splits (train={TRAIN_RATIO} / "
-          f"val={VAL_RATIO} / test={TEST_RATIO}) …")
-    dd = build_dataset(samples)
+        # Build splits
+        print(f"\nBuilding dataset splits (train={TRAIN_RATIO} / "
+              f"val={VAL_RATIO} / test={TEST_RATIO}) …")
+        dd = build_dataset(samples)
 
     for split_name, ds in dd.items():
         print(f"  {split_name:12s}: {len(ds):5d} sentences")

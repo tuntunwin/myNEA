@@ -92,7 +92,12 @@ def load_model(
             "  Run:  uv run python -m src.train --demo"
         )
 
-    tokenizer = AutoTokenizer.from_pretrained(str(model_path))
+    # Load tokenizer from the canonical HF model name — the vocabulary
+    # doesn't change during fine-tuning, and loading from a locally-saved
+    # tokenizer.json triggers a spurious "incorrect regex pattern" warning
+    # in transformers >= 4.57.
+    from src.config import MODEL_CHECKPOINT
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_CHECKPOINT)
     model = AutoModelForTokenClassification.from_pretrained(str(model_path))
     model.eval()
 

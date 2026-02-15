@@ -313,8 +313,10 @@ def train(
         print(f"  {split_name:12s}: {len(ds):5d} sentences")
 
     # ── 2. Tokenise + align labels ──────────────────
-    tokenizer = get_tokenizer(checkpoint=model_checkpoint)
-    print(f"\n▸ Tokenizer: {model_checkpoint or MODEL_CHECKPOINT}")
+    tokenizer = get_tokenizer()
+    print(f"\n▸ Tokenizer: {MODEL_CHECKPOINT}")
+    if model_checkpoint:
+        print(f"  (model weights from: {model_checkpoint})")
     print(f"  vocab_size = {tokenizer.vocab_size:,}")
     print(f"  max_length = {MAX_LENGTH}")
 
