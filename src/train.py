@@ -36,6 +36,7 @@ from datasets import DatasetDict, load_from_disk
 from transformers import (
     AutoModelForTokenClassification,
     DataCollatorForTokenClassification,
+    EarlyStoppingCallback,
     Trainer,
     TrainingArguments,
 )
@@ -133,6 +134,7 @@ def build_training_args(
         per_device_eval_batch_size=batch_size if batch_size is not None else CFG.per_device_eval_batch_size,
         num_train_epochs=epochs if epochs is not None else CFG.num_train_epochs,
         weight_decay=CFG.weight_decay,
+        warmup_ratio=CFG.warmup_ratio,
         eval_strategy=CFG.eval_strategy,
         save_strategy=CFG.save_strategy,
         logging_steps=CFG.logging_steps,
@@ -184,6 +186,7 @@ def build_model(
         num_labels=NUM_LABELS,
         id2label=ID2LABEL,
         label2id=LABEL2ID,
+        use_safetensors=True,
     )
     return model
 
@@ -304,7 +307,7 @@ def train(
     """
     print("=" * 60)
     print("  NEA Training Pipeline")
-    print("  Fine-tune DistilBERT for Myanmar+English NER")
+    print("  Fine-tune mDeBERTa-v3 for Myanmar+English NER")
     print("=" * 60)
 
     # ── 1. Dataset ──────────────────────────────────
@@ -348,13 +351,20 @@ def train(
     print(f"    epochs                  : {training_args.num_train_epochs}")
     print(f"    batch_size (per device) : {training_args.per_device_train_batch_size}")
     print(f"    learning_rate           : {training_args.learning_rate}")
+    print(f"    warmup_ratio            : {training_args.warmup_ratio}")
     print(f"    fp16                    : {training_args.fp16}")
     print(f"    gradient_accumulation   : {training_args.gradient_accumulation_steps}")
     print(f"    eval_strategy           : {training_args.eval_strategy}")
     print(f"    save_strategy           : {training_args.save_strategy}")
+    print(f"    early_stopping_patience : {CFG.early_stopping_patience}")
     print(f"    output_dir              : {training_args.output_dir}")
 
-    # ── 6. Trainer ──────────────────────────────────
+    # ── 6. Trainer + EarlyStoppingCallback ──────────
+    early_stopping_cb = EarlyStoppingCallback(
+        early_stopping_patience=CFG.early_stopping_patience,
+        early_stopping_threshold=CFG.early_stopping_threshold,
+    )
+
     trainer = Trainer(
         model=model,
         args=training_args,
@@ -363,6 +373,7 @@ def train(
         processing_class=tokenizer,
         data_collator=data_collator,
         compute_metrics=compute_metrics,
+        callbacks=[early_stopping_cb],
     )
 
     # ── 7. Train ────────────────────────────────────
@@ -452,7 +463,7 @@ def train(
 def main() -> None:
     """CLI entry point for the training pipeline."""
     parser = argparse.ArgumentParser(
-        description="Train DistilBERT for Myanmar+English NER",
+        description="Train mDeBERTa-v3 for Myanmar+English NER",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 

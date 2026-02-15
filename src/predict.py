@@ -97,7 +97,12 @@ def load_model(
     # tokenizer.json triggers a spurious "incorrect regex pattern" warning
     # in transformers >= 4.57.
     from src.config import MODEL_CHECKPOINT
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_CHECKPOINT)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_CHECKPOINT, use_fast=True)
+    assert tokenizer.is_fast, (
+        f"Tokenizer for {MODEL_CHECKPOINT} is not a fast tokenizer. "
+        "word_ids() requires a fast (Rust-backed) tokenizer. "
+        "Install `sentencepiece` and `protobuf` and retry."
+    )
     model = AutoModelForTokenClassification.from_pretrained(str(model_path))
     model.eval()
 

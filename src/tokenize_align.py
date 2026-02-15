@@ -67,7 +67,13 @@ def get_tokenizer() -> PreTrainedTokenizerBase:
     PreTrainedTokenizerBase
         The loaded tokenizer, ready for use with ``is_split_into_words=True``.
     """
-    return AutoTokenizer.from_pretrained(MODEL_CHECKPOINT)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_CHECKPOINT, use_fast=True)
+    assert tokenizer.is_fast, (
+        f"A fast tokenizer is required for word_ids() label alignment, "
+        f"but {MODEL_CHECKPOINT!r} loaded a slow tokenizer. "
+        f"Install 'sentencepiece' and 'protobuf' and retry."
+    )
+    return tokenizer
 
 
 # ──────────────────────────────────────────────
